@@ -159,8 +159,11 @@ type Traffic struct {
 	// closed is shut by Close so a reclamation abandons its remaining budget
 	// instead of holding shutdown open for minutes. Nil on the zero value, which
 	// stopping() treats as "not closing".
-	closed    chan struct{}
-	closeOnce sync.Once
+	closed       chan struct{}
+	closeOnce    sync.Once
+	backupMu     sync.Mutex
+	backupCancel context.CancelFunc
+	backupWG     sync.WaitGroup
 	// pass is the set of hosts whose MITM interception failed for a proxy/protocol
 	// reason; connections to them are tunneled transparently (fail-open) so the
 	// request still reaches the target — unrecorded — instead of being killed.
@@ -444,6 +447,12 @@ func (t *Traffic) Close() error {
 	if t.closed != nil {
 		t.closeOnce.Do(func() { close(t.closed) })
 	}
+	t.backupMu.Lock()
+	if t.backupCancel != nil {
+		t.backupCancel()
+	}
+	t.backupMu.Unlock()
+	t.backupWG.Wait()
 	t.reaping.Wait()
 	return t.db.Close()
 }

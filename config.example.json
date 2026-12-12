@@ -1,5 +1,5 @@
 {
-  "_comment": "复制为 config.json（或用环境变量 ARTEX_CONFIG 指定其它路径）。本文件仅含 database 与 skill_dir 两项；LLM 等其余配置走环境变量或应用内设置，不在此文件。",
+  "_comment": "复制为 config.json（或用环境变量 ARTEX_CONFIG 指定其它路径）。本文件包含 database、skill_dir 与 traffic_backup；LLM 等其余配置走环境变量或应用内设置，不在此文件。",
 
   "_comment_database": "PostgreSQL 连接。优先级：环境变量 ARTEX_PG_DSN > 本文件 database。两种写法二选一：(A) 填下面的分字段；(B) 只填 database.dsn 一个完整连接串。",
   "database": {
@@ -19,5 +19,16 @@
   },
 
   "_comment_skill_dir": "skill 根目录（每个子目录一个 skill，含 SKILL.md）。优先级：环境变量 ARTEX_SKILL_DIR > 本字段 > 默认（可执行文件同级的 skills/）。留空或删除本字段即用默认。相对路径相对当前工作目录解析。",
-  "skill_dir": "/opt/artex/skills"
+  "skill_dir": "/opt/artex/skills",
+
+  "_comment_traffic_backup": "可选的后台定时云备份，默认关闭，修改后重启生效。需安装并配置 rclone，remote 填已配置的云端目标（例如 cloud:artex/traffic）。仅备份请求与响应摘要，不上传原始报文，不删除本地原始流量。启用后启动时立即执行首次备份，随后按 interval 执行；配置或 rclone 错误仅停用备份，不影响录制代理。",
+  "_comment_traffic_backup_defaults": "rclone_path 留空默认 rclone；interval 留空默认 1h；upload_timeout 留空默认 10m；batch_size 为 0 或省略默认 200。时长使用 Go duration 格式（如 30m、2h），时长与批大小必须为正数。",
+  "traffic_backup": {
+    "enabled": false,
+    "remote": "cloud:artex/traffic",
+    "rclone_path": "rclone",
+    "interval": "1h",
+    "upload_timeout": "10m",
+    "batch_size": 200
+  }
 }

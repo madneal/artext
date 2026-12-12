@@ -1,5 +1,5 @@
 // Package config loads runtime configuration from a JSON file, with environment
-// variables taking precedence. Currently it carries the PostgreSQL connection.
+// variables taking precedence for supported settings.
 package config
 
 import (
@@ -24,10 +24,22 @@ type Database struct {
 	SSLMode  string `json:"sslmode"`
 }
 
+// TrafficBackup configures scheduled cloud backups of traffic request/response
+// summaries. Duration strings and defaults are resolved by the server.
+type TrafficBackup struct {
+	Enabled       bool   `json:"enabled"`
+	Remote        string `json:"remote"`
+	RclonePath    string `json:"rclone_path"`
+	Interval      string `json:"interval"`
+	UploadTimeout string `json:"upload_timeout"`
+	BatchSize     int    `json:"batch_size"`
+}
+
 // Config is the on-disk config file shape.
 type Config struct {
-	Database Database `json:"database"`
-	SkillDir string   `json:"skill_dir"`
+	Database      Database      `json:"database"`
+	SkillDir      string        `json:"skill_dir"`
+	TrafficBackup TrafficBackup `json:"traffic_backup"`
 }
 
 // BaseDir is the directory that anchors all runtime artifacts (config.json and
