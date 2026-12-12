@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -26,6 +27,10 @@ type BackupOptions struct {
 	UploadTimeout time.Duration
 	BatchSize     int
 }
+
+var backupNameRE = regexp.MustCompile(`^requests-[a-f0-9]{32}\.jsonl\.gz$`)
+
+const backupBatchBytes = 20 * 1024 * 1024
 
 const backupSchema = `
 CREATE TABLE IF NOT EXISTS traffic_backup_batches (
@@ -104,6 +109,7 @@ func (t *Traffic) StartBackup(opts BackupOptions) error {
 		cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
 		return cmd.Run()
 	}
+	log.Printf("[traffic-backup] enabled: interval=%s batch_size=%d", opts.Interval, opts.BatchSize)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.backupCancel = cancel
 	t.backupWG.Add(1)
@@ -137,7 +143,37 @@ func (t *Traffic) newBackupRunner(opts BackupOptions) (*backupRunner, error) {
 	if _, err := t.db.Exec(backupSchema); err != nil {
 		return nil, err
 	}
-	return &backupRunner{traffic: t, opts: opts, target: target, dir: dir}, nil
+	b := &backupRunner{traffic: t, opts: opts, target: target, dir: dir}
+	if err := b.recoverFiles(); err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+func (b *backupRunner) recoverFiles() error {
+	files, err := os.ReadDir(b.dir)
+	if err != nil {
+		return err
+	}
+	for _, file := range files {
+		name := file.Name()
+		base := strings.TrimSuffix(name, ".part")
+		if file.IsDir() || !backupNameRE.MatchString(base) {
+			continue
+		}
+		var exists bool
+		if err := b.traffic.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM traffic_backup_batches WHERE name=? AND target=?)`, name, b.target).Scan(&exists); err != nil {
+			return err
+		}
+		// A crash before the ledger commit leaves an unreferenced file. Its
+		// exchanges have no membership markers, so the next batch exports them.
+		if !exists {
+			if err := os.Remove(filepath.Join(b.dir, name)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (b *backupRunner) cycle(ctx context.Context) error {
@@ -186,13 +222,18 @@ FROM exchanges e WHERE e.rowid<=? AND NOT EXISTS (
 		return "", err
 	}
 	var records []backupRecord
+	var requestBytes int64
 	for rows.Next() {
 		r := backupRecord{Version: 1, BodyEncoding: "base64"}
 		if err := rows.Scan(&r.ID, &r.TS, &r.Host, &r.Method, &r.URL, &r.RequestLength, &r.ResponseStatus, &r.ResponseLength, &r.legacyPath); err != nil {
 			rows.Close()
 			return "", err
 		}
+		if len(records) > 0 && requestBytes+int64(r.RequestLength) > backupBatchBytes {
+			break
+		}
 		records = append(records, r)
+		requestBytes += int64(r.RequestLength)
 	}
 	err = errors.Join(rows.Err(), rows.Close())
 	if err != nil {
@@ -289,7 +330,7 @@ FROM exchanges e WHERE e.rowid<=? AND NOT EXISTS (
 }
 
 func (b *backupRunner) upload(ctx context.Context, name string) error {
-	if filepath.Base(name) != name || !strings.HasPrefix(name, "requests-") || !strings.HasSuffix(name, ".jsonl.gz") {
+	if !backupNameRE.MatchString(name) {
 		return errors.New("invalid traffic backup filename")
 	}
 	path := filepath.Join(b.dir, name)
@@ -298,7 +339,7 @@ func (b *backupRunner) upload(ctx context.Context, name string) error {
 	}
 	uploadCtx, cancel := context.WithTimeout(ctx, b.opts.UploadTimeout)
 	defer cancel()
-	if err := b.run(uploadCtx, "copyto", path, b.opts.Remote+"/"+name, "--retries", "3", "--low-level-retries", "3"); err != nil {
+	if err := b.run(uploadCtx, "copyto", path, b.opts.Remote+"/"+name, "--checksum", "--retries", "3", "--low-level-retries", "3"); err != nil {
 		return fmt.Errorf("rclone copy failed: %w", err)
 	}
 	if err := b.run(uploadCtx, "check", b.dir, b.opts.Remote, "--include", "/"+name, "--one-way"); err != nil {
@@ -308,6 +349,9 @@ func (b *backupRunner) upload(ctx context.Context, name string) error {
 		return err
 	}
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if _, err := b.traffic.db.ExecContext(ctx, `UPDATE traffic_backup_batches SET state='complete' WHERE name=? AND target=?`, name, b.target); err != nil {
 		return err
 	}
 	log.Printf("[traffic-backup] uploaded and verified batch %s", name)
@@ -325,10 +369,13 @@ func (b *backupRunner) cleanUploaded(ctx context.Context) error {
 		if err := rows.Scan(&name); err != nil {
 			return err
 		}
-		if filepath.Base(name) != name {
+		if !backupNameRE.MatchString(name) {
 			return errors.New("invalid traffic backup cleanup path")
 		}
 		if err := os.Remove(filepath.Join(b.dir, name)); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		if _, err := b.traffic.db.ExecContext(ctx, `UPDATE traffic_backup_batches SET state='complete' WHERE name=? AND target=?`, name, b.target); err != nil {
 			return err
 		}
 	}
