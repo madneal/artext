@@ -222,6 +222,61 @@ CGO_ENABLED=0 go build -tags embedui -o artex ./cmd/artex
 
 **常用参数**：`./start.sh -addr :8787 -proxy :8788`（`-addr` 前端+API，`-proxy` 流量录制代理）。启动脚本会把参数原样透传给 `artex`。
 
+### 流量自动备份到 Google Drive
+
+可通过配置文件启用后台流量备份。ARTEX 负责增量导出，**rclone** 负责 Google Drive 授权、上传和远端校验。备份只包含完整请求，以及响应状态码、正文长度等摘要；**不包含响应头和响应正文**。本地完整录制不变，因此它不是完整漏洞证据或整套 ARTEX 的灾难恢复备份。
+
+先安装 rclone（新版 Docker 镜像已内置），并以运行 ARTEX 的用户完成一次授权：
+
+```bash
+mkdir -p ./data/rclone
+rclone config --config ./data/rclone/rclone.conf
+# 新建名为 gdrive 的 Google Drive remote，按向导完成授权。
+export RCLONE_CONFIG="$PWD/data/rclone/rclone.conf"
+rclone lsd gdrive:
+```
+
+无浏览器服务器的授权方式见 [rclone Google Drive 文档](https://rclone.org/drive/)。rclone 会自动刷新 token，配置目录需要可写；此文件含凭据，请限制访问权限。
+
+在现有 `config.json` 中增加以下字段，随后重启 ARTEX：
+
+```json
+{
+  "traffic_backup": {
+    "enabled": true,
+    "remote": "gdrive:ARTEX/traffic/server-1",
+    "interval": "1h",
+    "upload_timeout": "10m",
+    "batch_size": 200,
+    "rclone_path": "rclone"
+  }
+}
+```
+
+`enabled` 默认关闭。其余默认值如上，`remote` 必填；`interval`、`upload_timeout` 支持 `30m`、`2h` 等 Go duration 格式，`batch_size` 范围为 1–10000。启用后立即执行一次，再按周期处理；每轮会追赶启动该轮时已有的未备份记录。备份覆盖当前录制库内所有 host，包括启用前已有记录；它不会自动开启流量录制，无法备份已被删除的历史流量。
+
+Docker Compose 部署时，在 `artex` 服务中合并以下配置。`data/` 已由默认 Compose 持久化，授权文件放入上面的 `./data/rclone/rclone.conf`：
+
+```yaml
+environment:
+  RCLONE_CONFIG: /app/data/rclone/rclone.conf
+volumes:
+  - ./config.json:/app/config.json:ro
+```
+
+保留服务原有的环境变量与挂载。容器内 `config.json` 的数据库连接应指向 Compose 的 `postgres` 服务；原有 `ARTEX_PG_DSN` 也可继续覆盖数据库配置。使用旧镜像时，需要更新到包含 rclone 的镜像，单独更新 ARTEX 二进制不会安装 rclone。
+
+**运行行为与排查：**
+
+- 每批最多导出 `batch_size` 条，另外以约 20 MiB 原始请求正文限制批次；单条大请求仍完整保留，因此一个包可超过此大小。文件名为 `requests-<随机ID>.jsonl.gz`。
+- 每行是一条 JSON，包含 `version`、`id`、Unix 秒时间戳 `ts`、`host`、`method`、`url`、`request_length`、`response_status`、`response_length`。`request_head` 和 `request_body` 都是 Base64，分别由 `head_encoding`、`body_encoding` 标识；空请求正文可能为 `null`。请求内容保留录制器捕获的字节，并非 TLS 或原始 HTTP/2 帧。
+- 批次先落在 `data/traffic/_backup/`，上传并通过 `rclone check` 后才登记成功、删除本地导出包。原始流量不删除；待上传包、账本和失败记录随 `data/` 持久化，重启后继续重试。
+- 网络、授权、配额或校验失败时，本轮停止上传，下个周期重试同一批次。请求正文缺失、损坏或只剩预览时，不会把不完整请求标为已备份；该条登记到 SQLite 的 `traffic_backup_errors` 并在后续周期重试，其余正常记录继续备份。长时间上传失败会积累本地待上传文件，需要关注磁盘空间。
+- 日志以 `[traffic-backup]` 标识运行、成功和失败；配置无效或找不到 rclone 时，本次启动禁用备份并输出错误，不影响录制。修复后重启生效。rclone 详细输出不会写入应用日志，可用相同运行用户执行上面的 `rclone lsd` 检查授权。
+- 更改 `remote` 会为该目标重新备份现有流量；不同实例建议使用不同子目录。若只更改 rclone remote 名称背后的 Google 账号或目录，账本不会自动识别，应同时修改这里的 `remote` 路径。
+
+云端文件可下载后用 `gzip -dc <文件名>.jsonl.gz` 解压，再用脚本逐行解析并解码请求。此导出格式不接入现有任务归档的导入接口，也不支持从流量列表直接读取云端历史。Cookie、Authorization 和请求业务数据会原样进入备份，请使用有相应访问控制的私有 Drive 目录。
+
 ### 反向代理部署（HTTPS / 只开放 443）
 
 前端和 API/SSE 都由同一个后端端口（默认 `:8787`）提供，实时活动流默认走**同源**地址，因此**无需配置 `NEXT_PUBLIC_SSE_BASE`**，公网只开放 443、把 8787 留在内网即可。

@@ -29,6 +29,8 @@ type BackupOptions struct {
 }
 
 var backupNameRE = regexp.MustCompile(`^requests-[a-f0-9]{32}\.jsonl\.gz$`)
+var legacyBackupBlobRE = regexp.MustCompile(`@blob sha256:([0-9a-f]{64})`)
+var errBackupRequestsSkipped = errors.New("unreadable backup requests deferred until next cycle")
 
 const backupBatchBytes = 20 * 1024 * 1024
 
@@ -47,6 +49,13 @@ CREATE TABLE IF NOT EXISTS traffic_backup_items (
  exchange_id TEXT NOT NULL,
  batch TEXT NOT NULL,
  PRIMARY KEY(target,exchange_id)
+);
+CREATE TABLE IF NOT EXISTS traffic_backup_errors (
+ target TEXT NOT NULL,
+ exchange_id TEXT NOT NULL,
+ last_cycle TEXT NOT NULL,
+ error TEXT NOT NULL,
+ PRIMARY KEY(target,exchange_id)
 );`
 
 type backupRecord struct {
@@ -56,7 +65,8 @@ type backupRecord struct {
 	Host           string `json:"host"`
 	Method         string `json:"method"`
 	URL            string `json:"url"`
-	RequestHead    string `json:"request_head"`
+	RequestHead    []byte `json:"request_head"`
+	HeadEncoding   string `json:"head_encoding"`
 	RequestBody    []byte `json:"request_body"`
 	BodyEncoding   string `json:"body_encoding"`
 	RequestLength  int    `json:"request_length"`
@@ -69,6 +79,7 @@ type backupRunner struct {
 	traffic *Traffic
 	opts    BackupOptions
 	target  string
+	cycleID string
 	dir     string
 	run     func(context.Context, ...string) error
 }
@@ -143,7 +154,7 @@ func (t *Traffic) newBackupRunner(opts BackupOptions) (*backupRunner, error) {
 	if _, err := t.db.Exec(backupSchema); err != nil {
 		return nil, err
 	}
-	b := &backupRunner{traffic: t, opts: opts, target: target, dir: dir}
+	b := &backupRunner{traffic: t, opts: opts, target: target, dir: dir, cycleID: rand.Text()}
 	if err := b.recoverFiles(); err != nil {
 		return nil, err
 	}
@@ -177,6 +188,7 @@ func (b *backupRunner) recoverFiles() error {
 }
 
 func (b *backupRunner) cycle(ctx context.Context) error {
+	b.cycleID = rand.Text()
 	// Fix the horizon so continuous recording cannot starve shutdown or the next
 	// interval. Row membership, rather than this horizon, controls deduplication.
 	var horizon int64
@@ -191,6 +203,9 @@ func (b *backupRunner) cycle(ctx context.Context) error {
 		err := b.traffic.db.QueryRowContext(ctx, `SELECT name FROM traffic_backup_batches WHERE target=? AND state='pending' ORDER BY name LIMIT 1`, b.target).Scan(&name)
 		if errors.Is(err, sql.ErrNoRows) {
 			name, err = b.prepare(ctx, horizon)
+		}
+		if errors.Is(err, errBackupRequestsSkipped) {
+			continue
 		}
 		if err != nil {
 			return err
@@ -217,14 +232,16 @@ func (b *backupRunner) prepare(ctx context.Context, horizon int64) (name string,
 	rows, err := tx.QueryContext(ctx, `SELECT e.id,e.ts,e.host,e.method,e.url,e.req_len,e.status,e.resp_len,e.path
 FROM exchanges e WHERE e.rowid<=? AND NOT EXISTS (
  SELECT 1 FROM traffic_backup_items i WHERE i.target=? AND i.exchange_id=e.id
-) ORDER BY e.rowid LIMIT ?`, horizon, b.target, b.opts.BatchSize)
+) AND NOT EXISTS (
+ SELECT 1 FROM traffic_backup_errors f WHERE f.target=? AND f.exchange_id=e.id AND f.last_cycle=?
+) ORDER BY e.rowid LIMIT ?`, horizon, b.target, b.target, b.cycleID, b.opts.BatchSize)
 	if err != nil {
 		return "", err
 	}
 	var records []backupRecord
 	var requestBytes int64
 	for rows.Next() {
-		r := backupRecord{Version: 1, BodyEncoding: "base64"}
+		r := backupRecord{Version: 1, BodyEncoding: "base64", HeadEncoding: "base64"}
 		if err := rows.Scan(&r.ID, &r.TS, &r.Host, &r.Method, &r.URL, &r.RequestLength, &r.ResponseStatus, &r.ResponseLength, &r.legacyPath); err != nil {
 			rows.Close()
 			return "", err
@@ -261,45 +278,17 @@ FROM exchanges e WHERE e.rowid<=? AND NOT EXISTS (
 	}()
 	gz := gzip.NewWriter(file)
 	enc := json.NewEncoder(gz)
+	count := 0
 	for _, r := range records {
-		var blob sql.NullString
-		err := tx.QueryRowContext(ctx, `SELECT req_head,req_body,req_blob FROM exchange_bodies WHERE id=?`, r.ID).Scan(&r.RequestHead, &r.RequestBody, &blob)
-		if errors.Is(err, sql.ErrNoRows) && r.legacyPath != "" {
-			legacy := filepath.Join(t.dir, r.legacyPath, "request.http")
-			rel, relErr := filepath.Rel(t.dir, legacy)
-			if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-				return "", errors.New("invalid legacy traffic path")
+		if err := b.readRequest(ctx, tx, &r); err != nil {
+			if ctx.Err() != nil {
+				return "", ctx.Err()
 			}
-			raw, readErr := os.ReadFile(legacy)
-			if readErr != nil {
-				return "", readErr
+			if _, saveErr := tx.ExecContext(ctx, `INSERT INTO traffic_backup_errors(target,exchange_id,last_cycle,error) VALUES(?,?,?,?) ON CONFLICT(target,exchange_id) DO UPDATE SET last_cycle=excluded.last_cycle,error=excluded.error`, b.target, r.ID, b.cycleID, err.Error()); saveErr != nil {
+				return "", saveErr
 			}
-			head, body, found := strings.Cut(string(raw), "\r\n\r\n")
-			if !found {
-				head, body, _ = strings.Cut(string(raw), "\n\n")
-			}
-			r.RequestHead, r.RequestBody = head, []byte(body)
-			err = nil
-		}
-		if err != nil {
-			return "", fmt.Errorf("read backup request %s: %w", r.ID, err)
-		}
-		if blob.Valid && blob.String != "" {
-			blobPath, err := t.blobPath(blob.String)
-			if err != nil {
-				return "", err
-			}
-			r.RequestBody, err = os.ReadFile(blobPath)
-			if err != nil {
-				return "", err
-			}
-			sum := sha256.Sum256(r.RequestBody)
-			if hex.EncodeToString(sum[:]) != blob.String {
-				return "", errors.New("request blob checksum mismatch")
-			}
-		}
-		if len(r.RequestBody) != r.RequestLength {
-			return "", fmt.Errorf("incomplete backup request body: %s", r.ID)
+			log.Printf("[traffic-backup] request %s deferred until next interval: %v", r.ID, err)
+			continue
 		}
 		if err := enc.Encode(r); err != nil {
 			return "", err
@@ -307,6 +296,16 @@ FROM exchanges e WHERE e.rowid<=? AND NOT EXISTS (
 		if _, err := tx.ExecContext(ctx, `INSERT INTO traffic_backup_items(target,exchange_id,batch) VALUES(?,?,?)`, b.target, r.ID, name); err != nil {
 			return "", err
 		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM traffic_backup_errors WHERE target=? AND exchange_id=?`, b.target, r.ID); err != nil {
+			return "", err
+		}
+		count++
+	}
+	if count == 0 {
+		if err := tx.Commit(); err != nil {
+			return "", err
+		}
+		return "", errBackupRequestsSkipped
 	}
 	if err := gz.Close(); err != nil {
 		return "", err
@@ -320,13 +319,62 @@ FROM exchanges e WHERE e.rowid<=? AND NOT EXISTS (
 	if err := os.Rename(path+".part", path); err != nil {
 		return "", err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO traffic_backup_batches(name,target,count) VALUES(?,?,?)`, name, b.target, len(records)); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO traffic_backup_batches(name,target,count) VALUES(?,?,?)`, name, b.target, count); err != nil {
 		return "", err
 	}
 	if err := tx.Commit(); err != nil {
 		return "", err
 	}
 	return name, nil
+}
+
+func (b *backupRunner) readRequest(ctx context.Context, tx *sql.Tx, r *backupRecord) error {
+	t := b.traffic
+	var blob sql.NullString
+	err := tx.QueryRowContext(ctx, `SELECT req_head,req_body,req_blob FROM exchange_bodies WHERE id=?`, r.ID).Scan(&r.RequestHead, &r.RequestBody, &blob)
+	if errors.Is(err, sql.ErrNoRows) && r.legacyPath != "" {
+		legacy := filepath.Join(t.dir, r.legacyPath, "request.http")
+		rel, relErr := filepath.Rel(t.dir, legacy)
+		if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return errors.New("invalid legacy traffic path")
+		}
+		raw, readErr := os.ReadFile(legacy)
+		if readErr != nil {
+			return readErr
+		}
+		head, body, found := strings.Cut(string(raw), "\r\n\r\n")
+		if !found {
+			head, body, _ = strings.Cut(string(raw), "\n\n")
+		}
+		r.RequestHead, r.RequestBody = []byte(head), []byte(body)
+		if len(r.RequestBody) != r.RequestLength {
+			if match := legacyBackupBlobRE.FindSubmatch(r.RequestBody); match != nil {
+				blob = sql.NullString{String: string(match[1]), Valid: true}
+			}
+		}
+		err = nil
+	}
+	if err != nil {
+		return err
+	}
+	if blob.Valid && blob.String != "" {
+		path, err := t.blobPath(blob.String)
+		if err != nil {
+			return err
+		}
+		r.RequestBody, err = os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		sum := sha256.Sum256(r.RequestBody)
+		if hex.EncodeToString(sum[:]) != blob.String {
+			return errors.New("request blob checksum mismatch")
+		}
+	}
+	if len(r.RequestBody) != r.RequestLength {
+		return errors.New("incomplete request body")
+	}
+	return nil
 }
 
 func (b *backupRunner) upload(ctx context.Context, name string) error {

@@ -1,8 +1,10 @@
 package traffic
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -50,6 +52,89 @@ func TestBackupRecoversUncommittedAndUploadedFiles(t *testing.T) {
 	var state string
 	if err := tr.db.QueryRow(`SELECT state FROM traffic_backup_batches WHERE name=?`, pending).Scan(&state); err != nil || state != "complete" {
 		t.Fatalf("state=%s err=%v", state, err)
+	}
+}
+
+func TestBackupDefersBrokenRequestAndRetriesWithoutBlockingLaterRows(t *testing.T) {
+	tr := backupTestTraffic(t)
+	insertBackupRequest(t, tr, "broken", []byte("abc"))
+	insertBackupRequest(t, tr, "valid", []byte("def"))
+	if _, err := tr.db.Exec(`UPDATE exchange_bodies SET req_body=NULL WHERE id='broken'`); err != nil {
+		t.Fatal(err)
+	}
+	runner := testBackupRunner(t, tr, "gdrive:backup", 1)
+	var ids []string
+	runner.run = func(ctx context.Context, args ...string) error {
+		if args[0] == "copyto" {
+			for _, r := range readBackupRecords(t, args[1]) {
+				ids = append(ids, r.ID)
+			}
+		}
+		return nil
+	}
+	if err := runner.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 1 || ids[0] != "valid" {
+		t.Fatalf("broken request blocked later rows: %v", ids)
+	}
+	var failures int
+	if err := tr.db.QueryRow(`SELECT COUNT(*) FROM traffic_backup_errors WHERE exchange_id='broken'`).Scan(&failures); err != nil || failures != 1 {
+		t.Fatalf("failed records=%d err=%v", failures, err)
+	}
+	if _, err := tr.db.Exec(`UPDATE exchange_bodies SET req_body=? WHERE id='broken'`, []byte("abc")); err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 2 || ids[1] != "broken" {
+		t.Fatalf("repaired request not retried: %v", ids)
+	}
+	if err := tr.db.QueryRow(`SELECT COUNT(*) FROM traffic_backup_errors`).Scan(&failures); err != nil || failures != 0 {
+		t.Fatalf("failure not cleared count=%d err=%v", failures, err)
+	}
+}
+
+func TestBackupPreservesLegacyBlobsAndNonUTF8Headers(t *testing.T) {
+	for _, body := range [][]byte{bytes.Repeat([]byte("legacy text"), maxInlineBody/10+1), bytes.Repeat([]byte{0, 255, 1}, maxInlineBody/3+1)} {
+		t.Run(fmt.Sprintf("first-byte-%d", body[0]), func(t *testing.T) {
+			tr := backupTestTraffic(t)
+			stored := tr.spill(body, "application/octet-stream")
+			if stored.hash == "" {
+				t.Fatal("fixture did not spill")
+			}
+			head := []byte("POST / HTTP/1.1\nHost: example.test\nX-Name: caf\xe9")
+			legacy := append(append([]byte{}, head...), []byte("\n\npreview\n…[truncated] @blob sha256:"+stored.hash)...)
+			dir := filepath.Join(tr.dir, "legacy")
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "request.http"), legacy, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tr.db.Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path) VALUES('legacy',1,'example.test','POST','/','https://example.test/',200,'text/plain',?,0,'legacy')`, len(body)); err != nil {
+				t.Fatal(err)
+			}
+			insertBackupRequest(t, tr, "modern", []byte("abc"))
+			if _, err := tr.db.Exec(`UPDATE exchange_bodies SET req_head=? WHERE id='modern'`, string(head)); err != nil {
+				t.Fatal(err)
+			}
+			runner := testBackupRunner(t, tr, "gdrive:backup", 10)
+			name, err := runner.prepare(context.Background(), 100)
+			if err != nil {
+				t.Fatal(err)
+			}
+			records := readBackupRecords(t, filepath.Join(runner.dir, name))
+			if len(records) != 2 || !bytes.Equal(records[0].RequestBody, body) {
+				t.Fatal("legacy spilled body changed")
+			}
+			for _, r := range records {
+				if r.HeadEncoding != "base64" || !bytes.Equal(r.RequestHead, head) {
+					t.Fatal("non-UTF8 request header changed")
+				}
+			}
+		})
 	}
 }
 
